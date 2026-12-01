@@ -1,0 +1,29 @@
+# All environment files, including .env.example
+.env
+.env.*
+
+# Python virtual environments
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Test and coverage output
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Logs
+*.log
+
+# Database backups
+*.dump
+*.backup
+
+# Editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

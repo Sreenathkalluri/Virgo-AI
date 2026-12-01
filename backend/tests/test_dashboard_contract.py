@@ -1,0 +1,84 @@
+"""HTTP contracts for the dashboard request and session cache policy."""
+
+from datetime import datetime
+from unittest import TestCase
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+from fastapi.testclient import TestClient
+
+from main import app, require_user
+from pms_config import Property
+
+
+class DashboardContractTests(TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+        self.user = {"email": "operator@example.com"}
+        self.prop = Property(
+            id="test-property", provider="cloudbeds", source_id="test-source",
+            name="Test Hotel", timezone=ZoneInfo("UTC"),
+            emails=frozenset({self.user["email"]}), token_env="TEST_PMS_TOKEN",
+        )
+        self.day = datetime.now(self.prop.timezone).date().isoformat()
+        self.body = {"hotel_id": self.prop.id, "snapshot_date": self.day}
+
+    def authorize(self):
+        app.dependency_overrides[require_user] = lambda: self.user
+        self.addCleanup(app.dependency_overrides.pop, require_user, None)
+
+    def test_health_does_not_connect_to_postgresql(self):
+        with patch("api_dependencies.psycopg.connect") as connect:
+            response = self.client.get("/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})
+        connect.assert_not_called()
+
+    def test_session_and_dashboard_reject_unsigned_requests_without_cache_storage(self):
+        responses = [
+            self.client.get("/auth/me"),
+            self.client.post("/hotels/dashboard", json=self.body),
+        ]
+        for response in responses:
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    def test_invalid_dates_do_not_reach_the_dashboard_handler(self):
+        self.authorize()
+        with patch("routes.pms.dashboard") as dashboard:
+            response = self.client.post("/hotels/dashboard", json={**self.body, "snapshot_date": "2026-02-30"})
+        self.assertEqual(response.status_code, 422)
+        dashboard.assert_not_called()
+
+    def test_property_access_is_checked_before_opening_cache(self):
+        self.authorize()
+        self.user["email"] = "other@example.com"
+        with patch("pms_config.properties", return_value={self.prop.id: self.prop}), \
+                patch("routes.pms.cache") as cache:
+            response = self.client.post("/hotels/dashboard", json=self.body)
+        self.assertEqual(response.status_code, 404)
+        cache.assert_not_called()
+
+    def test_body_route_matches_legacy_get_and_does_not_return_record_samples(self):
+        self.authorize()
+        query_results = {
+            "get_reservations": {"count": 4, "sample": [{"id": "private-record-id"}],
+                                 "movements": {"arrivals": 2, "departures": 1}},
+            "get_occupancy": {"rooms": 12, "booked_room_nights": 3},
+            "get_operational_occupancy": {"error": "cache_warming"},
+        }
+        with patch("pms_config.properties", return_value={self.prop.id: self.prop}), \
+                patch("routes.pms.cache") as cache, \
+                patch("routes.pms.perf_counter", side_effect=[0, .001, 0, .002, 0, .003, 0, .004, 0, .005] * 2), \
+                patch("routes.pms.PMSQueries.execute", side_effect=lambda name, _: query_results[name]):
+            cache.return_value.metadata.return_value = {"available": False}
+            current = self.client.post("/hotels/dashboard", json=self.body)
+            legacy = self.client.get(f"/hotels/{self.prop.id}/dashboard", params={"snapshot_date": self.day})
+        self.assertEqual(current.status_code, 200)
+        self.assertEqual(current.json(), legacy.json())
+        self.assertEqual(current.json()["arrivalsToday"], 2)
+        self.assertEqual(current.json()["retrievalMs"], {
+            "reservations": 1, "revenue": 2, "payments": 3, "occupancy": 4, "operationalOccupancy": 5,
+        })
+        self.assertEqual(current.headers["Cache-Control"], "no-store")
+        self.assertNotIn("private-record-id", current.text)

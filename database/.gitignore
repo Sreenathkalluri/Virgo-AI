@@ -1,0 +1,10 @@
+.env
+.env.*
+*.dump
+*.backup
+*.bak
+*.log
+backups/
+exports/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="description" content="Virgo AI is a hotel operations workspace for property dashboards and AI-assisted reporting." />
+    <meta name="theme-color" content="#dcecf8" />
+    <link rel="icon" type="image/png" sizes="48x48" href="/virgo-icon.png" />
+    <title>Virgo AI | Hotel Operations</title>
+    <style>
+      body { margin: 0; background: #dcecf8; }
+      .virgo-startup {
+        box-sizing: border-box;
+        min-height: 100vh;
+        min-height: 100dvh;
+        display: grid;
+        place-items: center;
+        padding: 24px;
+        text-align: center;
+        color: #173149;
+        font-family: system-ui, sans-serif;
+      }
+      .virgo-startup img { display: block; margin: 0 auto 12px; }
+      .virgo-startup strong { font-size: 24px; font-weight: 600; }
+      .virgo-startup p { margin: 8px 0 0; color: #405d75; font-size: 14px; }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="virgo-startup">
+        <div>
+          <img src="/virgo-icon.png" alt="" width="48" height="48" />
+          <strong>Virgo AI</strong>
+          <noscript><p>Enable JavaScript to open the workspace.</p></noscript>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
