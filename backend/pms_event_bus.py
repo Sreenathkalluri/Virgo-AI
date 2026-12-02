@@ -5,7 +5,7 @@ import os
 from functools import lru_cache
 from uuid import uuid4
 
-from redis.exceptions import RedisError
+from postgres_store import StorageError
 
 from pms_adapters import identifier
 from pms_config import ENTITIES, PMSError
@@ -75,7 +75,7 @@ def receive(service, configured):
                     continue
                 try:
                     service.enqueue_event(prop, entity, record_id, delivery_id)
-                except (PMSError, RedisError):
+                except (PMSError, StorageError):
                     receiver.abandon_message(message)
                     return
                 receiver.complete_message(message)

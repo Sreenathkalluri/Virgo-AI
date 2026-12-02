@@ -65,20 +65,26 @@ class DashboardContractTests(TestCase):
             "get_reservations": {"count": 4, "sample": [{"id": "private-record-id"}],
                                  "movements": {"arrivals": 2, "departures": 1}},
             "get_occupancy": {"rooms": 12, "booked_room_nights": 3},
+            "get_booking_activity": {"count": 5},
+            "get_room_inventory": {"record_count": 12},
+            "get_cloudbeds_dashboard": {"status": {"error": "cache_warming"}},
             "get_operational_occupancy": {"error": "cache_warming"},
         }
         with patch("pms_config.properties", return_value={self.prop.id: self.prop}), \
                 patch("routes.pms.cache") as cache, \
-                patch("routes.pms.perf_counter", side_effect=[0, .001, 0, .002, 0, .003, 0, .004, 0, .005] * 2), \
+                patch("routes.pms.perf_counter", side_effect=[0, .001, 0, .006, 0, .002, 0, .003, 0, .004, 0, .005] * 2), \
                 patch("routes.pms.PMSQueries.execute", side_effect=lambda name, _: query_results[name]):
             cache.return_value.metadata.return_value = {"available": False}
+            cache.return_value.cloudbeds_dashboard.return_value = {"status": {"error": "cache_warming"}}
             current = self.client.post("/hotels/dashboard", json=self.body)
             legacy = self.client.get(f"/hotels/{self.prop.id}/dashboard", params={"snapshot_date": self.day})
         self.assertEqual(current.status_code, 200)
         self.assertEqual(current.json(), legacy.json())
         self.assertEqual(current.json()["arrivalsToday"], 2)
+        self.assertEqual(current.json()["bookingActivity"]["count"], 5)
+        self.assertEqual(current.json()["roomInventory"]["record_count"], 12)
         self.assertEqual(current.json()["retrievalMs"], {
-            "reservations": 1, "revenue": 2, "payments": 3, "occupancy": 4, "operationalOccupancy": 5,
+            "reservations": 1, "bookings": 6, "revenue": 2, "payments": 3, "occupancy": 4, "operationalOccupancy": 5,
         })
         self.assertEqual(current.headers["Cache-Control"], "no-store")
         self.assertNotIn("private-record-id", current.text)

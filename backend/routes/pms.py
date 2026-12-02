@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from hmac import compare_digest
 from time import perf_counter
 
-from redis.exceptions import RedisError
+from postgres_store import StorageError
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -26,7 +26,6 @@ def sync(property_id: str, tasks: BackgroundTasks, user=Depends(require_user)):
     prop = authorized_property(property_id, user)
     service = cache()
     service.store.ping()
-    service.ensure_temporary()
     tasks.add_task(service.sync, prop, force=True)
     return {"accepted": True, "property_id": prop.id}
 
@@ -75,6 +74,7 @@ def dashboard(hotel_id: str, snapshot_date: date, user=Depends(require_user)):
         return result
 
     reservations = retrieve("reservations", "get_reservations")
+    bookings = retrieve("bookings", "get_booking_activity")
     reservation_status = reservations.get("data")
     if reservation_status is None:
         reservation_status = {key: reservations[key] for key in ("available", "complete", "error")
@@ -87,16 +87,24 @@ def dashboard(hotel_id: str, snapshot_date: date, user=Depends(require_user)):
         started = perf_counter()
         try:
             meta = query.cache.metadata(prop, entity)
-        except (PMSError, RedisError):
-            meta = {"available": False, "fresh": False, "error": "redis_unavailable"}
-        financial[label] = query.execute(tool, args) if meta.get("available") else {"data": meta}
+        except (PMSError, StorageError):
+            meta = {"available": False, "fresh": False, "error": "pms_cache_unavailable"}
+        financial[label] = (query.execute(tool, args) if meta.get("available")
+                            else query.history(tool, snapshot_date) or {"data": meta})
         retrieval_ms[label] = round((perf_counter() - started) * 1000, 2)
     occupancy = retrieve("occupancy", "get_occupancy")
     movements = reservations.get("movements", {})
     operational = ({"operationalOccupancy": retrieve("operationalOccupancy", "get_operational_occupancy")}
                    if prop.provider == "cloudbeds" and snapshot_date == today else {})
-    return {**operational, "retrievalMs": retrieval_ms,
+    cloudbeds_report = {}
+    if prop.provider == "cloudbeds" and snapshot_date == today:
+        report = query.execute("get_cloudbeds_dashboard", args)
+        cloudbeds_report["cloudbedsDashboard"] = report if "status" in report else {"status": report}
+    inventory = query.execute("get_room_inventory", {}) if snapshot_date == today else None
+    return {**operational, **cloudbeds_report, "retrievalMs": retrieval_ms,
             "date": snapshot_date, "reportingToday": today, "reportingTimeZone": str(prop.timezone),
+            "bookingActivity": {"count": bookings.get("count"), "status": bookings.get("data", bookings)},
+            "roomInventory": inventory,
             "isFuture": is_future, "occupancyBasis": occupancy.get("basis"), "occupancyScope": occupancy.get("scope_label"), "kpis": {
         "occupancyToday": occupancy.get("booked_occupancy_percent"),
         "roomsOccupied": occupancy.get("booked_room_nights"),

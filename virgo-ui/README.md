@@ -7,7 +7,7 @@ The command starts FastAPI from the backend virtual environment when port 8000
 is free, waits for the session endpoint, and serves Vite at http://localhost:5713/.
 It reuses an existing FastAPI process when one is already running and restarts
 the API if its listener goes away during development.
-Start Redis separately and configure the backend credentials in backend/.env.
+Set up PostgreSQL with pgvector and configure the backend credentials in backend/.env.
 
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 

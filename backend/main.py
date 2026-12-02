@@ -14,7 +14,7 @@ from routes.chat import ChatRequest, ChatResponse, chat, rag_chat, router as cha
 from routes.health import health, router as health_router
 from pms_config import PMSError
 from pms_worker import lifespan
-from redis.exceptions import RedisError
+from postgres_store import StorageError
 from routes.pms import router as pms_router
 from routes.integrations import cloudbeds_connection, router as integrations_router
 
@@ -52,10 +52,10 @@ async def validation_error(request, exc):
     ]})
 
 @app.exception_handler(PMSError)
-@app.exception_handler(RedisError)
+@app.exception_handler(StorageError)
 async def pms_error(request, exc):
     return JSONResponse(status_code=503, content={"detail": (
-        str(exc) if isinstance(exc, PMSError) else "redis_unavailable"
+        str(exc) if isinstance(exc, PMSError) else "pms_cache_unavailable"
     )})
 
 

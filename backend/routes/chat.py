@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field, field_validator
 
 from api_dependencies import require_user
+from chat_daily_metrics import daily_metric_answer, daily_metric_call
 
 router = APIRouter()
 
@@ -40,37 +41,8 @@ class MovementCount(BaseModel):
 
 
 MOVEMENT_LABELS = {"get_arrivals": "Scheduled arrivals", "get_departures": "Scheduled departures"}
-DAILY_MOVEMENT = re.compile(
-    r"(?:how many )?((?:scheduled )?(?:arrivals|departures)|scheduled check[- ]?(?:ins|outs))"
-    r"(?:\s+(?:on\s+|for\s+)?(today|tomorrow|yesterday|\d{4}-\d{2}-\d{2}))?[?.!]*",
-    re.IGNORECASE,
-)
 AFFIRMATIVE_REPLY = re.compile(r"(?:yes|yeah|yep|sure|please do|yes please)[.!?]*", re.IGNORECASE)
 CHOICE_OFFER = re.compile(r"(?:Would you like|Do you want)\s+([^?\n]{1,180}?)\s+or\s+([^?\n]{1,180})\?\s*$", re.IGNORECASE)
-
-
-def daily_movement_call(request, zone):
-    match = DAILY_MOVEMENT.fullmatch(request.question)
-    if not match:
-        return None
-    movement, period = match.groups()
-    if period is None and request.history:
-        return None
-    try:
-        if period is None:
-            day = request.snapshot_date
-        elif period.lower() in {"today", "tomorrow", "yesterday"}:
-            offset = {"today": 0, "tomorrow": 1, "yesterday": -1}[period.lower()]
-            day = datetime.now(zone).date() + timedelta(days=offset)
-        else:
-            day = date.fromisoformat(period)
-        movement = movement.lower().removeprefix("scheduled ").replace("-", "").replace(" ", "")
-        name = "get_arrivals" if movement in {"arrivals", "checkins"} else "get_departures"
-        return name, {
-            "start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat(),
-        }
-    except (ValueError, OverflowError):
-        return None
 
 
 class ChatToolUsage(BaseModel):
@@ -95,6 +67,8 @@ def cached_endpoint(provider, name, result):
             return "POST /api/connector/v1/services/getAvailability/2024-01-22"
         return f"POST /api/connector/v1/{MewsAdapter.endpoints[entity][0]}"
     if provider == "cloudbeds":
+        if name == "get_cloudbeds_dashboard":
+            return "GET /api/v1.2/getDashboard"
         if name == "get_operational_occupancy":
             return "GET /api/v1.3/getHousekeepingStatus"
         if entity in {"financial_transactions", "payments"}:
@@ -114,8 +88,6 @@ class ChatResponse(BaseModel):
 @router.post("/hotels/{hotel_id}/chat", response_model=ChatResponse)
 @router.post("/hotels/{hotel_id}/chat/rag", response_model=ChatResponse, deprecated=True, include_in_schema=False)
 def chat(hotel_id: str, request: ChatRequest, user=Depends(require_user)):
-    from knowledge import BOOKING_TOOL, BOOKING_TOOL_NAME, TOOL, TOOL_NAME, search_knowledge
-    from orchestrator import run_chat
     from pms_adapters import provider_requests
     from pms_cache import cache
     from pms_config import authorized_property
@@ -132,22 +104,29 @@ def chat(hotel_id: str, request: ChatRequest, user=Depends(require_user)):
             first, second = offer.groups()
             return {"answer": f"Which would you prefer: {first.strip()} or {second.strip()}?"}
 
+    direct_call = daily_metric_call(request, prop.timezone)
     question, references = mask_question(request.question)
     scopes = {"get_reservation_details": "reservation", "get_guest_information": "guest"}
     usage = []
 
     def run_tool(name, args):
-        if name == TOOL_NAME:
-            return search_knowledge(prop, args)
-        if name == BOOKING_TOOL_NAME:
-            return search_knowledge(prop, args, corpus="bookings")
+        if name not in TOOLS:
+            from knowledge import BOOKING_TOOL_NAME, TOOL_NAME, search_knowledge
+
+            if name == TOOL_NAME:
+                return search_knowledge(prop, args)
+            if name == BOOKING_TOOL_NAME:
+                return search_knowledge(prop, args, corpus="bookings")
         if name in scopes:
             alias = args.get("record_id") if isinstance(args, dict) else None
             reference = references.get(alias) if isinstance(alias, str) else None
             if not reference or reference[0] != scopes[name]:
                 return {"available": False, "complete": False, "error": "explicit_record_id_required"}
             args = {"record_id": reference[1]}
-        return PMSQueries(cache(), prop, allow_stale=True).execute(name, args)
+        return PMSQueries(
+            cache(), prop, allow_stale=True, cached_only=direct_call is not None,
+            dashboard=direct_call is not None and name in {"calculate_revenue", "get_payment_summary"},
+        ).execute(name, args)
 
     def execute(name, args):
         requests = set()
@@ -158,7 +137,9 @@ def chat(hotel_id: str, request: ChatRequest, user=Depends(require_user)):
             provider_requests.reset(token)
         if name in TOOLS:
             endpoints = sorted(requests)
-            access = "request" if endpoints else "unavailable" if result.get("error") else "cache"
+            status = result.get("data") or result.get("status") or {}
+            unavailable = result.get("error") or status.get("available") is False
+            access = "request" if endpoints else "unavailable" if unavailable else "cache"
             if access == "cache":
                 endpoint = cached_endpoint(prop.provider, name, result)
                 if endpoint:
@@ -177,17 +158,19 @@ def chat(hotel_id: str, request: ChatRequest, user=Depends(require_user)):
             usage.append(entry)
         return result
 
-    direct_call = daily_movement_call(request, prop.timezone)
     if direct_call:
-        name, args = direct_call
+        name, label, field, args = direct_call
         data = execute(name, args)
-        result = {"answer": "A scheduled count is unavailable for that date.",
+        result = {"answer": daily_metric_answer(label, field, args["start"], data),
                   "tools_used": [{"name": name, "result": data}]}
         if data.get("error") == "dates_outside_cached_provider_coverage":
             result["answer"] = "The cached reservations do not cover that date."
         elif data.get("error") == "summary_refresh_pending":
             result["answer"] = "The scheduled counts are still syncing."
     else:
+        from knowledge import BOOKING_TOOL, TOOL
+        from orchestrator import run_chat
+
         result = run_chat(
             question, prop.id, request.snapshot_date,
             tool_executor=execute, definitions=[*tool_definitions(), TOOL, BOOKING_TOOL],
@@ -214,6 +197,9 @@ def chat(hotel_id: str, request: ChatRequest, user=Depends(require_user)):
                 "Never invent results or identify "
                 "guests. State any availability, coverage, and freshness limits. Distinguish booked "
                 "occupancy from actual occupancy and unbooked rooms from sellable availability. "
+                "Use get_cloudbeds_dashboard for the current Cloudbeds-reported summary. "
+                "Use reservation tools for calculated arrivals, departures, bookings, and occupancy. "
+                "Describe a result with source daily_history as an archived aggregate. "
                 "For current Cloudbeds in-house or actual occupancy questions, call operational occupancy "
                 "for the current property date. Report its occupied-room count as housekeeping-reported. "
                 "Describe party totals only as guests on reservations marked checked in. An overdue "
@@ -258,12 +244,14 @@ def chat(hotel_id: str, request: ChatRequest, user=Depends(require_user)):
         result_data = tool["result"]
         if "data" in result_data:
             data_status[tool["name"]] = result_data["data"]
+        elif tool["name"] == "get_cloudbeds_dashboard" and "status" in result_data:
+            data_status[tool["name"]] = result_data["status"]
         elif result_data.get("error"):
             data_status[tool["name"]] = {"available": False, "complete": False, "error": result_data["error"]}
-    failures = {"redis_unavailable", "redis_not_configured"}
+    failures = {"pms_cache_unavailable", "pms_cache_not_configured"}
     results = [tool["result"] for tool in result.get("tools_used", ())]
     if results and all(item.get("error") in failures for item in results):
-        answer = "The live PMS cache is offline. The requested data will be available once Redis is running and the PMS refresh succeeds."
+        answer = "The PMS cache is temporarily unavailable."
     elif len(usage) == 1 and usage[0].get("movement") and (
         usage[0]["movement"].end - usage[0]["movement"].start == timedelta(days=1)
     ):

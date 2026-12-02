@@ -1,13 +1,11 @@
 """Publish a property knowledge corpus from a local folder."""
 import argparse
-import os
 from datetime import date
 from pathlib import Path
 
-from dotenv import load_dotenv
-
 from knowledge import publish_knowledge
 from pms_config import properties
+from runtime_config import load_environment
 
 
 def documents_from(directory):
@@ -54,7 +52,7 @@ def booking_profiles(prop):
 
 
 def main():
-    load_dotenv(Path(__file__).with_name(".env"))
+    load_environment()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("property_id")
     parser.add_argument("directory", nargs="?", type=Path)
@@ -67,13 +65,10 @@ def main():
         parser.error("Use --bookings without a document directory.")
     if not args.bookings and (args.directory is None or not args.directory.is_dir()):
         parser.error("Provide a directory containing the complete property corpus.")
-    url = os.getenv("KNOWLEDGE_REDIS_URL")
-    if not url:
-        parser.error("Set KNOWLEDGE_REDIS_URL to a Redis server with Search and Query support.")
     if args.bookings:
-        count = publish_knowledge(prop, booking_profiles(prop), url, corpus="bookings")
+        count = publish_knowledge(prop, booking_profiles(prop), corpus="bookings")
     else:
-        count = publish_knowledge(prop, documents_from(args.directory), url)
+        count = publish_knowledge(prop, documents_from(args.directory))
     print(f"Published {count} searchable chunks for {prop.id}.")
 
 
