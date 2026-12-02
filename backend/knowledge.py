@@ -3,14 +3,15 @@ import hashlib
 import json
 import logging
 import os
-from contextlib import contextmanager
+from pathlib import Path
+
+import psycopg
 
 from fastapi import HTTPException
-from langchain_core.embeddings import Embeddings
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from redis import Redis
 
-from embeddings import BATCH_SIZE, DIMENSIONS, MODEL, OpenAIEmbeddings
+from api_dependencies import connect
+from embeddings import BATCH_SIZE, OpenAIEmbeddings
 from pms_privacy import redact
 from text_splitting import split_record_text
 
@@ -39,39 +40,17 @@ BOOKING_TOOL = {"type": "function", "function": {
 }}
 
 
-class KnowledgeEmbeddings(Embeddings):
-    def embed_documents(self, texts):
-        return OpenAIEmbeddings().encode(texts).tolist()
-
-    def embed_query(self, text):
-        return OpenAIEmbeddings().encode(text).tolist()
-
-
 def property_prefix(prop, corpus="knowledge"):
     identity = json.dumps([prop.id, prop.provider, prop.source_id])
     return f"hotel-{corpus}-v1-" + hashlib.sha256(identity.encode()).hexdigest()
 
 
-@contextmanager
-def knowledge_connection(url):
-    tls = {"ssl_check_hostname": True} if url.startswith("rediss://") else {}
-    with Redis.from_url(url, socket_connect_timeout=3, socket_timeout=5, **tls) as client:
-        yield client
+def knowledge_connection():
+    return connect(os.getenv("PMS_DATABASE_URL"))
 
 
-def vector_store(client, index_name, *, from_existing):
-    from langchain_redis import RedisConfig, RedisVectorStore
-
-    config = RedisConfig(
-        redis_client=client, index_name=index_name, from_existing=from_existing,
-        embedding_dimensions=DIMENSIONS, distance_metric="COSINE",
-        metadata_schema=[{"name": "source", "type": "text"}],
-    )
-    return RedisVectorStore(KnowledgeEmbeddings(), config=config)
-
-
-def publish_knowledge(prop, documents, url, *, corpus="knowledge"):
-    """Publish a complete corpus only after every batch has been indexed."""
+def publish_knowledge(prop, documents, *, corpus="knowledge"):
+    """Replace a scoped corpus atomically after all embeddings are ready."""
     chunks = [
         (redact(source), chunk.strip())
         for source, text in documents
@@ -80,21 +59,36 @@ def publish_knowledge(prop, documents, url, *, corpus="knowledge"):
     ]
     if not chunks and corpus == "knowledge":
         raise ValueError("No searchable document text was found.")
-    digest = hashlib.sha256(json.dumps([MODEL, chunks]).encode()).hexdigest()
-    prefix = property_prefix(prop, corpus)
-    index_name = f"{prefix}-{digest}"
-    with knowledge_connection(url) as client:
-        pointer = prefix + ":active"
-        if client.get(pointer) != digest.encode("ascii"):
-            store = vector_store(client, index_name, from_existing=False)
-            for start in range(0, len(chunks), BATCH_SIZE):
-                batch = chunks[start:start + BATCH_SIZE]
-                store.add_texts(
-                    [text for _, text in batch],
-                    metadatas=[{"source": source} for source, _ in batch],
-                    keys=[str(index) for index in range(start, start + len(batch))],
-                )
-            client.set(pointer, digest)
+    ttl = int(os.getenv("PMS_CACHE_TTL_SECONDS", "21600") if corpus == "bookings"
+              else os.getenv("PMS_KNOWLEDGE_TTL_SECONDS", "604800"))
+    if ttl <= 0:
+        raise ValueError("Knowledge retention must be positive.")
+    scope = property_prefix(prop, corpus)
+    embeddings = OpenAIEmbeddings()
+    rows = []
+    for start in range(0, len(chunks), BATCH_SIZE):
+        batch = chunks[start:start + BATCH_SIZE]
+        vectors = embeddings.encode([text for _, text in batch]).tolist()
+        rows.extend((scope, start + offset, source, text, json.dumps(vector))
+                    for offset, ((source, text), vector) in enumerate(zip(batch, vectors, strict=True)))
+    with knowledge_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT to_regclass('hotel_knowledge_embedding_idx') AS index_name")
+        if cursor.fetchone()["index_name"] is None:
+            cursor.execute("SELECT pg_advisory_xact_lock(67513914680343)")
+            cursor.execute("SELECT to_regclass('hotel_knowledge_embedding_idx') AS index_name")
+            if cursor.fetchone()["index_name"] is None:
+                cursor.execute(Path(__file__).with_name("postgres_knowledge.sql").read_text(encoding="utf-8"))
+        cursor.execute("""
+            INSERT INTO hotel_knowledge_corpora(scope, expires_at)
+            VALUES (%s, clock_timestamp() + %s * interval '1 second')
+            ON CONFLICT(scope) DO UPDATE SET expires_at = excluded.expires_at
+        """, (scope, ttl))
+        cursor.execute("DELETE FROM hotel_knowledge_chunks WHERE scope = %s", (scope,))
+        if rows:
+            cursor.executemany("""
+                INSERT INTO hotel_knowledge_chunks(scope, position, source, content, embedding)
+                VALUES (%s, %s, %s, %s, %s::vector)
+            """, rows)
     return len(chunks)
 
 
@@ -103,32 +97,41 @@ def search_knowledge(prop, arguments, *, corpus="knowledge"):
         query = KnowledgeQuery.model_validate(arguments).query
     except ValidationError:
         return {"error": "invalid_knowledge_query"}
-    url = os.getenv("KNOWLEDGE_REDIS_URL")
-    if not url:
-        return {"error": "knowledge_not_configured"}
-
-    prefix = property_prefix(prop, corpus)
+    scope = property_prefix(prop, corpus)
     try:
-        with knowledge_connection(url) as client:
-            digest = client.get(prefix + ":active")
-            if not digest:
-                return {"error": "knowledge_not_indexed"}
-            generation = digest.decode("ascii")
-            if len(generation) != 64 or any(c not in "0123456789abcdef" for c in generation):
-                return {"error": "knowledge_unavailable"}
-            store = vector_store(client, f"{prefix}-{generation}", from_existing=True)
-            retriever = store.as_retriever(search_kwargs={"k": TOP_K})
-            documents = retriever.invoke(redact(query))
+        with knowledge_connection() as connection:
+            exists = connection.execute("""
+                SELECT 1 FROM hotel_knowledge_corpora WHERE scope = %s AND expires_at > statement_timestamp()
+            """, (scope,)).fetchone()
+        if not exists:
+            return {"error": "knowledge_not_indexed"}
+        vector = json.dumps(OpenAIEmbeddings().encode(redact(query)).tolist())
+        with knowledge_connection() as connection:
+            connection.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+            rows = connection.execute("""
+                SELECT d.source AS document, d.content AS text
+                FROM hotel_knowledge_chunks d
+                WHERE d.scope = %s AND EXISTS (
+                    SELECT 1 FROM hotel_knowledge_corpora c
+                    WHERE c.scope = d.scope AND c.expires_at > statement_timestamp()
+                )
+                ORDER BY d.embedding <=> %s::vector
+                LIMIT %s
+            """, (scope, vector, TOP_K)).fetchall()
+            if len(rows) < TOP_K:
+                # A filtered approximate scan can exhaust its budget before finding all matches.
+                rows = connection.execute("""
+                    SELECT d.source AS document, d.content AS text
+                    FROM hotel_knowledge_chunks d JOIN hotel_knowledge_corpora c USING (scope)
+                    WHERE d.scope = %s AND c.expires_at > statement_timestamp()
+                    ORDER BY (d.embedding <=> %s::vector) + 0, d.position
+                    LIMIT %s
+                """, (scope, vector, TOP_K)).fetchall()
     except HTTPException:
         return {"error": "knowledge_embeddings_unavailable"}
-    except Exception as exc:
-        # RedisVL versions expose different connection and index exception classes.
+    except psycopg.errors.UndefinedTable:
+        return {"error": "knowledge_not_indexed"}
+    except psycopg.Error as exc:
         logger.warning("Hotel knowledge retrieval failed (%s)", type(exc).__name__)
         return {"error": "knowledge_unavailable"}
-    return {
-        "data": {"available": True, "matches": len(documents)},
-        "excerpts": [
-            {"document": doc.metadata.get("source"), "text": doc.page_content}
-            for doc in documents
-        ],
-    }
+    return {"data": {"available": True, "matches": len(rows)}, "excerpts": rows}

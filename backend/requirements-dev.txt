@@ -1,2 +1,1 @@
 -r requirements.txt
-fakeredis>=2.32,<3

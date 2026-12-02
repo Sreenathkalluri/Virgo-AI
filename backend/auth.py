@@ -28,7 +28,8 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def build_auth(connect):
+def build_auth(connect, *, session_connect=None):
+    open_session_connection = session_connect or connect
     def check_origin(request: Request):
         """Reject browser writes from unexpected origins."""
         if request.method in {"GET", "HEAD", "OPTIONS"}:
@@ -59,7 +60,7 @@ def build_auth(connect):
         if not token:
             raise HTTPException(401, "Please log in.")
 
-        with connect() as connection:
+        with open_session_connection() as connection:
             user = connection.execute(
                 """
                 SELECT u.id, u.email

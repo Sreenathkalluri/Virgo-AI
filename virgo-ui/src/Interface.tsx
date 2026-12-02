@@ -46,7 +46,7 @@ type MewsMetrics = {
   availability: { groups: { type: string; categories: MewsCategory[] }[]; category_count: number; expected_category_count: number } | null;
 };
 
-type DatasetStatus = { fresh?: boolean; complete?: boolean; reconciled_at?: string; polled_through?: string; error?: string };
+type DatasetStatus = { fresh?: boolean; complete?: boolean; reconciled_at?: string; polled_through?: string; error?: string; source?: string };
 type DashboardFinance = { totals?: Record<string, string> | null; count?: number; status: DatasetStatus };
 type OperationalOccupancy = {
   housekeeping_occupied_rooms?: number | null;
@@ -58,11 +58,26 @@ type OperationalOccupancy = {
   data?: DatasetStatus;
   error?: string;
 };
-type Dashboard = { retrievalMs?: Partial<Record<string, number>>; occupancyScope?: string; occupancyBasis?: string; operationalOccupancy?: OperationalOccupancy; isFuture?: boolean; reportingToday?: string; reportingTimeZone?: string; reservationActivity?: { status?: DatasetStatus; total: number | null; byStatus: Record<string, number>; averageStayNights: number | null }; financial?: Record<string, DashboardFinance>; dataStatus?: Record<string, DatasetStatus>; provider?: string; report_type?: 'daily_reservations'; mews_metrics?: MewsMetrics; kpis: Record<string, number | null>; arrivalsToday: number | null; departuresToday: number | null; activity: Record<string, number | null>; roomBlocks: Record<string, number | null> };
+type CloudbedsDashboard = {
+  status: DatasetStatus;
+  metrics?: Partial<Record<(typeof cloudbedsMetricGroups)[number]['rows'][number][0], number | null>> & {
+    roomBlocks?: Record<string, number | null>;
+  };
+};
+type RoomInventory = DatasetStatus & {
+  record_count?: number;
+  active_rooms_reported?: number;
+  configured_physical_rooms?: number | null;
+  data?: DatasetStatus;
+};
+type Dashboard = { retrievalMs?: Partial<Record<string, number>>; occupancyScope?: string; occupancyBasis?: string; operationalOccupancy?: OperationalOccupancy; cloudbedsDashboard?: CloudbedsDashboard; bookingActivity?: { count: number | null; status: DatasetStatus }; roomInventory?: RoomInventory | null; isFuture?: boolean; reportingToday?: string; reportingTimeZone?: string; reservationActivity?: { status?: DatasetStatus; total: number | null; byStatus: Record<string, number>; averageStayNights: number | null }; financial?: Record<string, DashboardFinance>; dataStatus?: Record<string, DatasetStatus>; provider?: string; report_type?: 'daily_reservations'; mews_metrics?: MewsMetrics; kpis: Record<string, number | null>; arrivalsToday: number | null; departuresToday: number | null; activity: Record<string, number | null>; roomBlocks: Record<string, number | null> };
 
 function dashboardSectionStatuses(data: Dashboard) {
   return [
+    ['Cloudbeds daily report', data.cloudbedsDashboard?.status],
     ['reservations', data.reservationActivity?.status],
+    ['bookings', data.bookingActivity?.status],
+    ['room inventory', data.roomInventory?.data ?? data.roomInventory],
     ['occupancy', data.dataStatus?.occupancy],
     ['operational occupancy', data.operationalOccupancy],
     ['revenue', data.financial?.revenue?.status],
@@ -80,6 +95,7 @@ function refreshStatus(status: DatasetStatus) {
   const asOf = status.polled_through ?? status.reconciled_at;
   if (!asOf) return status.error?.replaceAll('_', ' ') ?? 'Data unavailable';
   const time = new Date(asOf).toLocaleString();
+  if (status.source === 'daily_history') return `Archived ${time}`;
   if (status.fresh && status.complete) return `Synced ${time}`;
   const reason = status.error === 'provider_rate_limited' ? 'provider rate limit'
     : status.error && !['cache_warming', 'event_refresh_pending', 'summary_refresh_pending'].includes(status.error)
@@ -314,6 +330,46 @@ function MewsDashboard({ metrics }: { metrics?: MewsMetrics }) {
   </div>;
 }
 
+const cloudbedsMetricGroups = [
+  { label: 'Occupancy', rows: [
+    ['guestsInHouse', 'Guests in house'], ['roomsOccupied', 'Occupied rooms'],
+    ['percentageOccupied', 'Occupancy', '%'], ['capacity', 'Reported capacity'],
+    ['stayovers', 'Stayovers'], ['inHouse', 'Reported in-house count'],
+  ] },
+  { label: 'Booking activity', rows: [
+    ['arrivals', 'Arrivals'], ['arrivalsConfirmed', 'Confirmed arrivals'],
+    ['departures', 'Departures'], ['departuresConfirmed', 'Confirmed departures'],
+    ['bookings', 'Bookings'], ['cancellations', 'Cancellations'],
+  ] },
+  { label: 'Room blocks', rows: [
+    ['roomsBlocked', 'Blocked rooms'], ['percentageBlocked', 'Rooms blocked', '%'],
+  ] },
+] as const;
+
+function CloudbedsDashboardPanel({ report }: { report: CloudbedsDashboard }) {
+  const metrics = report.metrics;
+  const roomBlocks = metrics?.roomBlocks;
+  return <section className="panel cloudbeds-daily-report">
+    <div className="panel-heading"><div><h2>Cloudbeds daily report</h2>
+      <p role="status">{report.status.error === 'cache_warming' && !metrics
+        ? 'Fetching today’s report from Cloudbeds.' : refreshStatus(report.status)}</p>
+    </div></div>
+    {metrics && <div className="cloudbeds-report-grid">{cloudbedsMetricGroups.map(group =>
+      <table className="cloudbeds-dashboard-table" key={group.label}>
+      <caption>{group.label}</caption>
+      <tbody>
+        {group.rows.map(([key, label, suffix]) => <tr key={key}>
+          <th scope="row">{label}</th><td>{displayNumber(metrics[key])}{metrics[key] != null && suffix}</td>
+        </tr>)}
+        {group.label === 'Room blocks' && roomBlocks && Object.entries({
+          blocked_dates: 'Blocked dates', courtesy_hold: 'Courtesy holds',
+          out_of_service: 'Out of service', allotment_block: 'Allotment blocks',
+        }).map(([key, label]) => <tr key={key}><th scope="row">{label}</th><td>{displayNumber(roomBlocks[key])}</td></tr>)}
+      </tbody>
+    </table>)}</div>}
+  </section>;
+}
+
 function DashboardView({ data, loading, date, provider }: { data: Dashboard | null; loading: boolean; date: string; provider: string }) {
   const slow = useSlowResponse(loading);
   const pendingSections = data ? dashboardPendingSections(data) : [];
@@ -343,18 +399,20 @@ function DashboardView({ data, loading, date, provider }: { data: Dashboard | nu
     {!loading && data && <div className="dashboard-report">{data.dataStatus ? <>
       {waitingSections.length > 0 && <p role="status" className="dashboard-sync-status">Waiting for {pendingListFormat.format(waitingSections)}.</p>}
       {rateLimitedSections.length > 0 && <p role="status" className="dashboard-sync-status">Mews is limiting requests for {pendingListFormat.format(rateLimitedSections)}. Sync will retry automatically.</p>}
-      {showingSavedOccupancy && <p role="status" className="panel-footnote">Showing room counts from the last occupancy sync.</p>}
-      {data.isFuture && <p className="panel-footnote">Today at the property is {data.reportingToday}. Figures for {date} reflect reservations already on the books and can change before that date.</p>}
+      {showingSavedOccupancy && <p role="status" className="panel-footnote">{occupancyStatus?.source === 'daily_history'
+        ? refreshStatus(occupancyStatus) : "Showing room counts from the last occupancy sync."}</p>}
+      {data.isFuture && <p className="panel-footnote">Today at the property is {data.reportingToday}. Reservation figures for {date} can change before that date.</p>}
       {data.reservationActivity?.status?.reconciled_at && !data.reservationActivity.status.fresh &&
         <p role="status" className="panel-footnote">Reservation figures · {refreshStatus(data.reservationActivity.status)}</p>}
-      <div className="metric-grid">
-        <MetricCard retrievalMs={data.retrievalMs?.occupancy} className="mobile-report-metric" kind="rooms" label="Booked occupancy" value={data.kpis.occupancyToday} detail="Selected night" suffix="%"/>
-        <MetricCard retrievalMs={data.retrievalMs?.reservations} className="mobile-report-metric" kind="rooms" label="Reservations" value={data.reservationActivity?.total} detail="Overlapping the selected night"/>
+      <div className="metric-grid dashboard-summary-grid">
+        <MetricCard retrievalMs={data.retrievalMs?.occupancy} kind="rooms" label="Booked occupancy" value={data.kpis.occupancyToday} detail="Selected night" suffix="%"/>
         <MetricCard retrievalMs={data.retrievalMs?.occupancy} kind="rooms" label={data.isFuture ? "Rooms booked so far" : "Booked rooms"} value={data.kpis.roomsOccupied} detail={data.kpis.physicalRooms == null ? occupancyRefreshing ? occupancyWaitingDetail : "Room inventory unavailable" : `${data.kpis.physicalRooms} ${data.occupancyBasis ? "active accommodation units" : "physical rooms"}${data.occupancyScope ? ` in ${data.occupancyScope}` : ""}`}/>
         <MetricCard retrievalMs={data.retrievalMs?.occupancy} kind="rooms" label={data.isFuture ? "Rooms unbooked so far" : "Unbooked rooms"} value={data.kpis.roomsAvailable} detail={data.kpis.roomsAvailable == null ? occupancyRefreshing ? occupancyWaitingDetail : "Room availability unavailable" : data.occupancyBasis ? data.occupancyScope ? `Usable rooms in ${data.occupancyScope}` : "Usable accommodation" : "Configured physical rooms"}/>
+        <MetricCard retrievalMs={data.retrievalMs?.bookings} kind="rooms" label="New bookings" value={data.bookingActivity?.count} detail="Created on this date within cached stay coverage"/>
         <MetricCard retrievalMs={data.retrievalMs?.reservations} kind="arrivals" label="Scheduled arrivals" value={data.arrivalsToday} detail={data.arrivalsToday == null && reservationsRefreshing ? "Syncing reservations" : "Reservations"}/>
         <MetricCard retrievalMs={data.retrievalMs?.reservations} kind="arrivals" label="Scheduled departures" value={data.departuresToday} detail={data.departuresToday == null && reservationsRefreshing ? "Syncing reservations" : "Reservations"}/>
       </div>
+      {data.cloudbedsDashboard && <CloudbedsDashboardPanel report={data.cloudbedsDashboard}/>}
       {data.operationalOccupancy && <OperationalOccupancyPanel report={data.operationalOccupancy} retrievalMs={data.retrievalMs?.operationalOccupancy}/>}
       <div className="dashboard-grid">
       {data.reservationActivity && <section className="panel">
@@ -372,6 +430,10 @@ function DashboardView({ data, loading, date, provider }: { data: Dashboard | nu
           {data.kpis.occupancyToday != null && <RetrievalTime milliseconds={data.retrievalMs?.occupancy}/>}
         </div>
         <OccupancyGauge value={data.kpis.occupancyToday}/>
+        {data.roomInventory && <div className="occupancy-details">
+          <span>{data.roomInventory.active_rooms_reported == null ? "PMS room resources" : "Active PMS rooms"}</span>
+          <strong>{displayNumber(data.roomInventory.active_rooms_reported ?? data.roomInventory.record_count)}</strong>
+        </div>}
         <ul>{Object.entries(data.dataStatus).map(([name, status]) => <li key={name}>
           {name[0].toUpperCase() + name.slice(1)} &middot; {refreshStatus(status)}
         </li>)}</ul>

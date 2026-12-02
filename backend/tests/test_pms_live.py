@@ -6,13 +6,13 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, call, patch
 from zoneinfo import ZoneInfo
 
-import fakeredis
 import httpx
-from redis.lock import Lock
+from postgres_fixture import PostgresTestCase
 
 from pms_adapters import CloudbedsAdapter, MewsAdapter
 from pms_cache import PMSCache, encode
 from pms_config import PMSError, Property
+from pms_daily_history import property_scope, save_history
 from pms_privacy import mask_question, redact
 from pms_queries import PMSQueries
 from pms_worker import reconcile
@@ -70,26 +70,10 @@ class AdapterDouble:
         return next((row for row in self.rows if row["id"] == record_id), None)
 
 
-class RedisLockDouble(Lock):
-    """Exercise the cache against a Redis double without requiring native Lua."""
-
-    def do_extend(self, additional_time, replace_ttl):
-        token = self.local.token.decode()
-        if self.redis.get(self.name) != token:
-            raise AssertionError("Test lock lease lost")
-        return self.redis.pexpire(self.name, int(additional_time * 1000))
-
-    def do_release(self, expected_token):
-        if self.redis.get(self.name) != expected_token.decode():
-            raise AssertionError("Test lock lease lost")
-        self.redis.delete(self.name)
-
-
-class CacheTests(TestCase):
+class CacheTests(PostgresTestCase):
     def setUp(self):
+        super().setUp()
         self.prop = property_context()
-        self.store = fakeredis.FakeRedis(decode_responses=True)
-        self.store.lock = lambda name, **kwargs: RedisLockDouble(self.store, name, **kwargs)
         self.service = PMSCache(self.store, None)
         self.adapter = AdapterDouble(self.prop)
         self.service.adapter = lambda _: self.adapter
@@ -98,24 +82,24 @@ class CacheTests(TestCase):
     def test_partial_publish_preserves_prior_generation_and_can_recover(self):
         self.service.sync_entity(self.prop, self.entity)
         key = self.service.key(self.prop, self.entity)
-        old_value = self.store.hget(key, "first")
+        old_value = self.store.get_field(key, "first")
         self.adapter.rows[0] = reservation(self.prop, "first", status="canceled")
         self.adapter.fail = True
         with self.assertRaisesRegex(PMSError, "synchronization_failed"):
             self.service.sync_entity(self.prop, self.entity, force=True)
-        self.assertEqual(self.store.hget(key, "first"), old_value)
+        self.assertEqual(self.store.get_field(key, "first"), old_value)
         self.assertFalse(self.service.metadata(self.prop, self.entity)["complete"])
         self.adapter.fail = False
         self.service.sync_entity(self.prop, self.entity)
         self.assertTrue(self.service.metadata(self.prop, self.entity)["fresh"])
-        self.assertNotEqual(self.store.hget(key, "first"), old_value)
+        self.assertNotEqual(self.store.get_field(key, "first"), old_value)
         self.assertGreater(self.store.ttl(key), 0)
 
     def test_point_updates_queue_dedup_delete_and_property_scope(self):
         self.service.sync_entity(self.prop, self.entity)
         key = self.service.key(self.prop, self.entity)
         other_key = self.service.key(property_context("two"), self.entity)
-        second = self.store.hget(key, "second")
+        second = self.store.get_field(key, "second")
         self.adapter.rows[0] = reservation(self.prop, "first", status="canceled")
         for _ in range(2):
             self.service.enqueue_event(self.prop, self.entity, "first", "provider-event")
@@ -123,12 +107,12 @@ class CacheTests(TestCase):
         self.service.drain_events(self.prop)
         self.assertEqual(self.adapter.calls, ["first"])
         self.assertTrue(self.service.metadata(self.prop, self.entity)["complete"])
-        self.assertIn("canceled", self.store.hget(key, "first"))
-        self.assertEqual(self.store.hget(key, "second"), second)
+        self.assertIn("canceled", self.store.get_field(key, "first"))
+        self.assertEqual(self.store.get_field(key, "second"), second)
         self.assertFalse(self.store.exists(other_key))
         self.adapter.rows.pop(0)
         self.service.update(self.prop, self.entity, "first", "deletion", event=True)
-        self.assertFalse(self.store.hexists(key, "first"))
+        self.assertFalse(self.store.has_field(key, "first"))
 
     def test_out_of_order_provider_version_cannot_replace_record(self):
         self.service.sync_entity(self.prop, self.entity)
@@ -150,10 +134,10 @@ class CacheTests(TestCase):
     def test_unchanged_event_does_not_invalidate_availability(self):
         self.service.sync_entity(self.prop, self.entity)
         key = self.service.key(self.prop, self.entity)
-        revision = self.store.hget(key, "@revision")
+        revision = self.store.get_field(key, "@revision")
         self.service.update(self.prop, self.entity, "first", event=True)
-        self.assertEqual(self.store.hget(key, "@revision"), revision)
-        self.assertIsNone(self.store.hget(key, "@event"))
+        self.assertEqual(self.store.get_field(key, "@revision"), revision)
+        self.assertIsNone(self.store.get_field(key, "@event"))
 
     def test_daily_count_retries_a_changed_snapshot_without_reusing_partial_rows(self):
         old = reservation(self.prop, "old")
@@ -223,7 +207,7 @@ class CacheTests(TestCase):
             fetch.assert_called_once_with(today - timedelta(days=1), tomorrow + timedelta(days=1))
             self.assertEqual(self.service.mews_room_availability(prop, tomorrow, tomorrow + timedelta(days=1))["rooms"], 11)
             event_at = datetime.fromisoformat(report["data"]["reconciled_at"]) + timedelta(microseconds=1)
-            self.store.hset(self.service.key(prop, "reservations"), "@event",
+            self.store.set_fields(self.service.key(prop, "reservations"), "@event",
                             event_at.isoformat())
             stale = self.service.mews_room_availability(prop, today, tomorrow, allow_stale=True)
             self.assertFalse(stale["data"]["fresh"])
@@ -250,9 +234,9 @@ class CacheTests(TestCase):
         self.assertEqual(result["by_status"], {"confirmed": 1})
         self.assertFalse(result["data"]["complete"])
 
-    def test_redis_loss_rebuild_and_point_miss(self):
+    def test_cache_loss_rebuild_and_point_miss(self):
         self.service.sync_entity(self.prop, self.entity)
-        self.store.flushall()
+        self.store.delete(self.service.key(self.prop, self.entity))
         result, metadata = self.service.record(self.prop, self.entity, "first")
         self.assertEqual(result["id"], "first")
         self.assertEqual(metadata["scope"], "single_record")
@@ -274,12 +258,12 @@ class CacheTests(TestCase):
         self.adapter.fetch_incremental_updates = interrupted
         with self.assertRaisesRegex(PMSError, "incremental_poll_failed"):
             recreated.poll_entity(self.prop, self.entity)
-        self.assertIsNone(self.store.hget(key, "@polled_through"))
+        self.assertIsNone(self.store.get_field(key, "@polled_through"))
         self.adapter.fetch_incremental_updates = lambda *args: iter([rows])
         recreated.poll_entity(self.prop, self.entity)
-        self.assertIsNotNone(self.store.hget(key, "@polled_through"))
-        self.assertIn("canceled", self.store.hget(key, "first"))
-        self.assertTrue(self.store.hexists(key, "new"))
+        self.assertIsNotNone(self.store.get_field(key, "@polled_through"))
+        self.assertIn("canceled", self.store.get_field(key, "first"))
+        self.assertTrue(self.store.has_field(key, "new"))
         self.assertTrue(recreated.metadata(self.prop, self.entity)["fresh"])
         self.assertGreater(self.store.ttl(key), 0)
 
@@ -287,37 +271,37 @@ class CacheTests(TestCase):
         prop = property_context(provider="mews")
         self.service.sync_entity(prop, self.entity)
         key = self.service.key(prop, self.entity)
-        revision = self.store.hget(key, "@revision")
+        revision = self.store.get_field(key, "@revision")
         later = datetime.now(prop.timezone) + timedelta(minutes=20)
-        self.store.hset(key, "@snapshot", encode({
+        self.store.set_fields(key, "@snapshot", encode({
             **{field: self.service.metadata(prop, self.entity)[field] for field in ("reconciled_at", "provider")},
             "coverage_from": prop.history_from.isoformat(),
             "coverage_until": (later.date() + timedelta(days=prop.reservation_future_days)).isoformat(),
         }))
         self.adapter.fetch_incremental_updates = Mock(return_value=iter([self.adapter.rows]))
-        with patch("pms_cache.now", return_value=later):
+        with patch("pms_cache_common.now", return_value=later):
             self.assertFalse(self.service.metadata(prop, self.entity)["fresh"])
             self.assertEqual(self.service.sync(prop, entities=(self.entity,)), ())
             self.assertTrue(self.service.metadata(prop, self.entity)["fresh"])
         self.adapter.fetch_incremental_updates.assert_called_once()
-        self.assertEqual(self.store.hget(key, "@revision"), revision)
+        self.assertEqual(self.store.get_field(key, "@revision"), revision)
 
     def test_dashboard_financial_summary_is_reused_until_records_change(self):
         day = datetime.now(self.prop.timezone).date()
         args = {"start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat()}
         key = self.service.key(self.prop, "payments")
         row = {"day": args["start"], "currency": "USD", "amount": "12"}
-        self.store.hset(key, mapping={
+        self.store.set_fields(key, mapping={
             "@snapshot": encode({"reconciled_at": datetime.now(self.prop.timezone).isoformat()}),
             "@revision": "first", "payment": encode(row),
         })
         queries = PMSQueries(self.service, self.prop, dashboard=True)
-        with patch.object(self.store, "hscan", wraps=self.store.hscan) as scan_rows:
+        with patch.object(self.store, "scan_fields", wraps=self.store.scan_fields) as scan_rows:
             for _ in range(2):
                 result = queries.execute("get_payment_summary", args)
                 self.assertEqual(result["totals"], {"USD": "12"})
             scan_rows.assert_called_once()
-        self.store.hset(key, mapping={"@revision": "second", "payment": encode({**row, "amount": "15"})})
+        self.store.set_fields(key, mapping={"@revision": "second", "payment": encode({**row, "amount": "15"})})
         self.assertEqual(queries.execute("get_payment_summary", args)["totals"], {"USD": "15"})
 
     def test_daily_reservation_summary_is_shared_across_process_caches_and_rebuilt(self):
@@ -332,10 +316,10 @@ class CacheTests(TestCase):
         self.assertEqual(dashboard.execute("get_reservations", args)["error"], "summary_refresh_pending")
         self.assertEqual(worker.execute("get_reservations", args)["movements"], {"arrivals": 1, "departures": 0})
         key = reader.key(self.prop, self.entity)
-        with patch.object(self.store, "hscan", wraps=self.store.hscan) as scan_rows:
+        with patch.object(self.store, "scan_fields", wraps=self.store.scan_fields) as scan_rows:
             self.assertEqual(dashboard.execute("get_reservations", args)["movements"]["arrivals"], 1)
             self.assertEqual(chat.execute("get_arrivals", args)["count"], 1)
-            self.store.hset(key, mapping={"@revision": "new",
+            self.store.set_fields(key, mapping={"@revision": "new",
                                           "first": encode({**self.adapter.rows[0], "status": "canceled"})})
             stale = dashboard.execute("get_reservations", args)
             self.assertEqual(stale["movements"]["arrivals"], 1)
@@ -351,7 +335,7 @@ class CacheTests(TestCase):
         self.service.adapter = lambda _: adapter
         self.service.sync_entity(prop, self.entity)
         key = self.service.key(prop, self.entity)
-        original = self.store.hget(key, "first")
+        original = self.store.get_field(key, "first")
         adapter.rows[0] = reservation(prop, "first", status="canceled")
 
         def failed_poll(*args):
@@ -359,18 +343,18 @@ class CacheTests(TestCase):
 
         adapter.fetch_incremental_updates = failed_poll
         self.service.sync(prop, entities=(self.entity,))
-        self.assertEqual(self.store.hget(key, "first"), original)
+        self.assertEqual(self.store.get_field(key, "first"), original)
         self.assertEqual(self.service.metadata(prop, self.entity)["error"], "incremental_poll_failed")
 
         self.service.sync(prop, entities=(self.entity,))
-        self.assertIn("canceled", self.store.hget(key, "first"))
+        self.assertIn("canceled", self.store.get_field(key, "first"))
         self.assertTrue(self.service.metadata(prop, self.entity)["fresh"])
-        self.assertIsNone(self.store.hget(key, "@polled_through"))
+        self.assertIsNone(self.store.get_field(key, "@polled_through"))
 
     def test_expired_snapshot_rebuilds_on_read(self):
         self.service.sync_entity(self.prop, self.entity)
         key = self.service.key(self.prop, self.entity)
-        self.store.expireat(key, 1)
+        self.store.expire(key, 0)
         self.assertFalse(self.service.metadata(self.prop, self.entity)["available"])
         self.assertTrue(self.service.scan(self.prop, self.entity)[0]["fresh"])
 
@@ -506,8 +490,8 @@ class ProviderTests(TestCase):
             httpx.Response(429, headers={"Retry-After": "30"}),
             httpx.Response(200, json={"Enterprise": {"Id": prop.source_id}}),
         ])
-        with patch("pms_adapters.monotonic", side_effect=[0, 0, 0, 30]), \
-                patch("pms_adapters.sleep") as wait, \
+        with patch("pms_adapter_mews.monotonic", side_effect=[0, 0, 0, 30]), \
+                patch("pms_adapter_mews.sleep") as wait, \
                 httpx.Client(transport=httpx.MockTransport(transport)) as client:
             adapter = MewsAdapter(prop, client)
             adapter.retry_rate_limited_pages = True
@@ -561,8 +545,9 @@ class ProviderTests(TestCase):
         self.assertNotIn("3141592653", question)
         self.assertNotIn("private@example.com", question)
 
-class LiveRouteTests(TestCase):
+class LiveRouteTests(PostgresTestCase):
     def setUp(self):
+        super().setUp()
         from fastapi.testclient import TestClient
 
         from main import app, require_user
@@ -574,8 +559,6 @@ class LiveRouteTests(TestCase):
         self.addCleanup(app.dependency_overrides.pop, require_user, None)
         self.prop = property_context()
         self.adapter = AdapterDouble(self.prop)
-        self.store = fakeredis.FakeRedis(decode_responses=True)
-        self.store.lock = lambda name, **kwargs: RedisLockDouble(self.store, name, **kwargs)
         self.service = PMSCache(self.store, None)
         self.service.adapter = lambda _: self.adapter
 
@@ -609,6 +592,93 @@ class LiveRouteTests(TestCase):
             "calculate_revenue", {"start": future.isoformat(), "end": end},
         )
         self.assertEqual(actuals["error"], "posted_financials_unavailable_for_future_dates")
+
+    @patch.dict("os.environ", {"TEST_PMS_TOKEN": "test-token"})
+    def test_cloudbeds_dashboard_reads_only_the_current_property_date(self):
+        today = datetime.now(self.prop.timezone).date()
+        self.service.background_reads = True
+
+        def provider(request):
+            self.assertEqual(request.url.path, "/api/v1.2/getDashboard")
+            self.assertEqual(request.url.params["propertyID"], self.prop.source_id)
+            self.assertEqual(request.url.params["date"], today.isoformat())
+            return httpx.Response(200, json={"success": True, "data": {
+                "guestsInHouse": 11, "arrivals": "0", "roomsOccupied": 0, "roomBlocks": {"out_of_service": 0},
+                "privateField": "discarded",
+            }})
+
+        transport = Mock(side_effect=provider)
+        url = f"/hotels/{self.prop.id}/dashboard"
+        with httpx.Client(transport=httpx.MockTransport(transport)) as http, \
+                patch("pms_config.properties", return_value={self.prop.id: self.prop}), \
+                patch("routes.pms.cache", return_value=self.service):
+            self.service.adapter = lambda prop: CloudbedsAdapter(prop, http)
+            for day in (today - timedelta(days=7), today + timedelta(days=7)):
+                other = self.client.get(url, params={"snapshot_date": day.isoformat()}).json()
+                self.assertNotIn("cloudbedsDashboard", other)
+            first = self.client.get(url, params={"snapshot_date": today.isoformat()}).json()
+            self.assertEqual(first["cloudbedsDashboard"]["status"]["error"], "cache_warming")
+            transport.assert_not_called()
+
+            self.service.warm_cloudbeds_dashboard(self.prop)
+            report = self.client.get(url, params={"snapshot_date": today.isoformat()}).json()["cloudbedsDashboard"]
+            self.assertEqual(report["date"], today.isoformat())
+            self.assertEqual(report["metrics"]["guestsInHouse"], 11)
+            self.assertEqual(report["metrics"]["arrivals"], 0)
+            self.assertEqual(report["metrics"]["roomsOccupied"], 0)
+            self.assertIsNone(report["metrics"]["capacity"])
+            self.assertNotIn("privateField", report["metrics"])
+            self.service.warm_cloudbeds_dashboard(self.prop)
+            transport.assert_called_once()
+
+            key = f"{self.service._dashboard_base(self.prop)}:{today}"
+            self.assertGreater(self.store.ttl(key), 0)
+            self.store.expire(key, 0)
+            expired = self.client.get(url, params={"snapshot_date": today.isoformat()}).json()["cloudbedsDashboard"]
+            self.assertEqual(expired["status"]["error"], "cache_warming")
+            transport.assert_called_once()
+
+    def test_daily_metrics_are_shared_after_the_snapshot_is_unavailable(self):
+        captured = datetime.now(self.prop.timezone)
+        day = captured.date() - timedelta(days=1)
+        status = {"available": True, "complete": True, "fresh": True}
+        save_history(self.store, self.prop, day, captured, {
+            "get_reservations": {"data": status, "count": 8,
+                                 "movements": {"arrivals": 3, "departures": 2},
+                                 "by_status": {"checked_out": 4, "private-provider-field": 4},
+                                 "sample": [{"id": "private-reservation"}]},
+            "calculate_revenue": {"data": status, "totals": {"USD": "125.00"}},
+            "get_booking_activity": {"data": {**status, "complete": False}, "count": 5},
+        })
+        snapshot_key = self.service.key(self.prop, "reservations")
+        self.store.set(snapshot_key, "temporary snapshot", ttl_seconds=60)
+        self.store.expire(snapshot_key, 0)
+        self.store.purge_expired()
+        self.service.background_reads = True
+        with patch("pms_config.properties", return_value={self.prop.id: self.prop}), \
+                patch("routes.pms.cache", return_value=self.service):
+            response = self.client.get(f"/hotels/{self.prop.id}/dashboard", params={"snapshot_date": day.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        report = response.json()
+        self.assertEqual(report["arrivalsToday"], 3)
+        self.assertEqual(report["departuresToday"], 2)
+        self.assertEqual(report["bookingActivity"]["count"], 5)
+        self.assertEqual(report["financial"]["revenue"]["totals"], {"USD": "125.00"})
+        self.assertNotIn("cloudbedsDashboard", report)
+
+        args = {"start": day.isoformat(), "end": captured.date().isoformat()}
+        chat_query = PMSQueries(self.service, self.prop, allow_stale=True)
+        arrivals = chat_query.execute("get_arrivals", args)
+        self.assertEqual(arrivals["count"], report["arrivalsToday"])
+        self.assertEqual(arrivals["data"]["source"], "daily_history")
+        other = replace(self.prop, source_id="different-provider-property")
+        self.assertIsNone(PMSQueries(self.service, other).history("get_arrivals", day))
+        with self.store.transaction() as cursor:
+            cursor.execute("SELECT payload FROM pms_daily_metrics WHERE property_scope = %s AND metric = %s",
+                           (property_scope(self.prop), "get_reservations"))
+            payload = cursor.fetchone()[0]
+        self.assertNotIn("sample", payload)
+        self.assertEqual(payload["by_status"], {"checked_out": 4, "unspecified": 4})
 
     def test_cloudbeds_webhook_authenticates_before_queueing(self):
         prop = replace(self.prop, webhook_env="TEST_WEBHOOK_SECRET")

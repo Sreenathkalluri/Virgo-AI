@@ -43,7 +43,7 @@ resource queue 'Microsoft.ServiceBus/namespaces/queues@2024-01-01' = {
   }
 }
 
-var roles = ['api', 'worker', 'redis']
+var roles = ['api', 'worker']
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = [for role in roles: {
   name: '${prefix}-${role}'
   location: location
